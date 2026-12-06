@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 
-from room import Problem, array, canonical, decode_json, fields, identifier, identifiers
+from room import Problem, array, canonical, decode_json, fields, identifier, identifiers, text
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class ReceivedEnvelope:
     sources: tuple[str, ...]
     worlds: tuple[tuple[str, ...], ...]
     digest: str
+    reviewer: str | None
 
 
 def _decode_evidence(value, aliases):
@@ -39,7 +40,8 @@ def decode_envelope(raw):
     outer = fields(decode_json(raw), ('version', 'kind', 'body', 'digest'))
     if type(outer['version']) is not int or outer['version'] != 1 or outer['kind'] != 'photo-review':
         raise Problem(400, 'unsupported_packet', 'Unsupported packet kind or version')
-    body = fields(outer['body'], ('packet_id', 'round_id', 'previous_round_id', 'aliases', 'evidence'))
+    body = fields(outer['body'], ('packet_id', 'round_id', 'previous_round_id', 'aliases', 'evidence'),
+                  ('reviewer',))
     try:
         frozen = canonical(outer).encode('ascii')
         digest = sha256(canonical(body).encode('ascii')).hexdigest()
@@ -54,7 +56,8 @@ def decode_envelope(raw):
         raise Problem(400, 'invalid_round', 'The previous round must differ from the review round')
     aliases = identifiers(body['aliases'], 'aliases')
     sources, worlds = _decode_evidence(body['evidence'], aliases)
-    return ReceivedEnvelope(packet_id, round_id, previous_round_id, aliases, sources, worlds, digest)
+    reviewer = None if body.get('reviewer') is None else text(body['reviewer'], 'reviewer')
+    return ReceivedEnvelope(packet_id, round_id, previous_round_id, aliases, sources, worlds, digest, reviewer)
 
 
 def iter_public_explanations(envelope):

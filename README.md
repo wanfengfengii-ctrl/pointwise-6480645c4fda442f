@@ -16,9 +16,11 @@ python3 -B demo.py
 手动启动时为两端选不同数据库文件。
 
 ```sh
-python3 -B -m issue.http --db issue.sqlite --port 8011
-python3 -B -m intake.http --db site.sqlite --port 8012
+python3 -B -m issue.http --db issue.sqlite --port 8011 --site-url http://127.0.0.1:8012
+python3 -B -m intake.http --db site.sqlite --port 8012 --issue-url http://127.0.0.1:8011
 ```
+
+`--site-url` 让出卷台把揭晓放行交给现场端，`--issue-url` 让现场端在盲评时核对在途揭晓。两端各自持有独立 SQLite 库，仅经这些 HTTP 交接；未配置或对端不可达时，揭晓与受影响的盲评按 202 暂候，可确定的讲评继续办理。
 
 默认绑定 `127.0.0.1`，用途是可信的本地讲评工作间。`seed.json` 提供课程参考原件及 `evening` 轮次。初始化重新打开已有数据库时补齐缺失结构和种子记录，保留同标识的现场存量值。业务写请求各用一次 SQLite 写事务，读取采用一致的本地事务视图。样例在 `demo.py`，传输、数据库和测试所用临时文件均独立于其他项目。
 
@@ -35,8 +37,10 @@ python3 -B -m intake.http --db site.sqlite --port 8012
 | `POST /disclosures` | `disclosure_id`, `authorized`, `rule`。登记需授权的来源线索。规则用实际展样号。 |
 | `POST /recognitions` | `round_id`, `reviewer`，以及 `source` 或 `sample_id` 中的一项。按原件身份记录前轮辨认。 |
 | `GET /recognitions/{round_id}` | 返回 `round_id` 和按姓名、来源排序的 `recognitions`，每项有 `reviewer`, `source`。这是单独交付现场的完整轮次快照。空数组表示该轮无人登记辨认。 |
-| `POST /packets` | `packet_id`, `round_id`, `previous_round_id`, `samples`, `sources` 与可选 `disclosures`。`samples` 是按卷内顺序排列的 `{alias,sample_id}` 数组，`sources` 列出公开允许的原件号，`disclosures` 是授权线索编号数组。成功返回 `packet` 字符串及发行 `receipt`。 |
+| `POST /packets` | `packet_id`, `round_id`, `previous_round_id`, `samples`, `sources` 与可选 `disclosures`、`reviewer`。`samples` 是按卷内顺序排列的 `{alias,sample_id}` 数组，`sources` 列出公开允许的原件号，`disclosures` 是授权线索编号数组。带非空 `reviewer` 时为该评委在本卷开启一次揭晓。成功返回 `packet` 字符串及发行 `receipt`。 |
 | `GET /packets/{packet_id}` | 按原号补发同样的 `packet` 和发行 `receipt`。同号重发走此入口。 |
+| `POST /reveals` | `reveal_id`, `packet_id`, `source`。为发卷时指定的评委办理单卷揭晓，`source` 必须出现在原卷某个合法解释中。成立返 200 与原作编号、标签、正文；卷未实收或放行未明返 202 且无正文。 |
+| `GET /reveals/status?packet_id=...` | 现场端裁决盲评时查询在途揭晓状态，返回 `none`、`pending` 或 `established`，待定件附 `reveal_id` 与 `source`。 |
 
 | 现场端 | 输入及返回 |
 | --- | --- |
@@ -44,8 +48,9 @@ python3 -B -m intake.http --db site.sqlite --port 8012
 | `POST /receive` | `{packet}`。校验后保存正式原字节，返回实收信息。完全相同的原件重投返回同一 `received_id`，同号异件报冲突。 |
 | `GET /received/{received_id}` | 返回实收号、卷号、轮次、样片匿名号、摘要、固定原件、有效 `supplements` 和当前 `explanations`。 |
 | `POST /supplements` | `{packet_id,rule}`。规则的成员使用该卷匿名号。有效补证返回实收号及该卷已生效规则，重复规则返回现状。矛盾规则报冲突，所有已生效证据保留。 |
-| `POST /reviews` | `request_id`, `received_id`, `reviewer`, `aliases`, `mode`, `comment`。选一张或两张不同样片，类别为 `blind` 或 `ordinary`。返回 `request_id`, `status`, `receipt`。 |
+| `POST /reviews` | `request_id`, `received_id`, `reviewer`, `aliases`, `mode`, `comment`。选一张或两张不同样片，类别为 `blind` 或 `ordinary`。返回 `request_id`, `status`, `receipt`。在途揭晓是否成立会改变盲评裁决时返 202，且无首执或终态。 |
 | `GET /reviews/{request_id}` | 返回已成立的原首执或当前待定记录。未知号和资格拒绝号返回 404。 |
+| `POST /reveal-grants` | 两台交接用的内部入口。出卷台把一次成立的揭晓（`packet_id`, `reviewer`, `source`）持久写入现场，原作据此进入该评委在该卷的已辨认集合。同参重复投递幂等。 |
 | `POST /rounds` / `GET /rounds/{round_id}` | 登记或查询轮次上下文，字段为 `round_id`, `title`。 |
 | `POST /close` | `{round_id}`。为已知轮次签发固定册，重复结课返回该册。 |
 | `GET /books/{book_id}` | 返回固定册及逐项原出处。 |
@@ -59,6 +64,8 @@ python3 -B -m intake.http --db site.sqlite --port 8012
 盲评用实收卷标明的前轮快照。讲评员从已安装快照里读取其此前认出的原件集合。对每个合法解释，同时核对所选样片是否全部未被认出。通过数等于总数时 `accepted` 并发放首执，零时 `rejected`，其余为 `pending`，后两种的 `receipt` 为 `null`。补证对整卷共同解释求交，空集报冲突。缺少前轮快照时盲评报冲突。普通讲评由讲评员显式选择，核验实收选择后办理。
 
 同一请求号绑定实收号、讲评员、按输入顺序的样片选择、类别和原评语。待定记录在原参数重试时重新核对本卷的最新有效证据。正式重投、已拒绝的同参重投各返回原结局，改参报冲突。只有首次正式受理才分配 `accepted_sequence` 和首执。结课从当时正式首执收集条目，按该序号排序，交叉核验原实收号、卷号和匿名引用，并保留原卷摘要。待定件不入册。此后可继续办理待定请求，已签发的册按原号读取签发时的固定条目。
+
+卷内揭晓在出卷台按号办理，每卷对发卷时指定的评委只保留一个揭晓位。出卷台先在本库持久保留揭晓号与参数，再经 HTTP 请现场端把原作持久计入该评委在该卷的已辨认集合；现场端写入成功即视为揭晓成立，即便回包随后丢失，同号同参重投仍复领同一成功回件。卷未实收或两台不通时返 202 且无原作正文。揭晓先于盲评成立时，把该原作并入该评委的已辨认集合再按补证后的共同解释裁决；盲评首执若先成立，后来的揭晓不改原回件，同号原样复领。只有在途揭晓是否成立会改变本次盲评裁决时才返 202，此时既无首执也无终态，与解释本身导致的 `pending` 相区分；普通讲评、其他评委和不受影响的盲评在断联时照常裁决。匿名卷与实收查询始终遮住原作正文、内部展样号和私人底稿的实际对应。
 
 ## 日常样例
 

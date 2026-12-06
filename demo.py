@@ -10,19 +10,23 @@ from issue.http import serve_issue
 
 
 class LocalService:
-    def __init__(self, serve, database):
+    def __init__(self, serve, database, *, serve_kwargs=None):
         self.serve = serve
         self.database = database
+        self.serve_kwargs = dict(serve_kwargs or {})
         self.server = None
         self.worker = None
 
     def start(self):
         if self.server is not None:
             raise RuntimeError('The service is already running')
-        self.server = self.serve(self.database)
+        self.server = self.serve(self.database, **self.serve_kwargs)
         self.worker = Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
         self.worker.start()
         return self
+
+    def base_url(self):
+        return f'http://127.0.0.1:{self.server.server_port}'
 
     def stop(self):
         if self.server is None:
@@ -94,8 +98,47 @@ def review_request(request_id, received, aliases, *, mode='blind', comment='比�
             'aliases': list(aliases), 'mode': mode, 'comment': comment}
 
 
+def run_reveal_demo(issuer, site):
+    snapshot = issuer.ok('GET', '/recognitions/matinee')
+    assert site.ok('POST', '/recognition-snapshots', snapshot) == snapshot
+    # A deterministic roll reserved for reviewer Lin, who has no prior-round recognition.
+    request = packet_request('roll-known', disclosures=('known-p', 'known-q'))
+    request['reviewer'] = 'Lin'
+    issued = issuer.ok('POST', '/packets', request)
+
+    # Reveal before the packet is received: the handover waits, so the answer is 202.
+    waiting = {'reveal_id': 'show-known', 'packet_id': 'roll-known', 'source': 'P'}
+    status, body = issuer.request('POST', '/reveals', waiting)
+    assert status == 202 and set(body) == {'reveal_id', 'packet_id', 'source'}
+    received = site.ok('POST', '/receive', {'packet': issued['packet']})
+    # The same request after the intake has the roll completes and returns the original.
+    status, granted = issuer.request('POST', '/reveals', waiting)
+    assert status == 200
+    assert granted == {'reveal_id': 'show-known', 'original_id': 'P',
+                       'label': '槐树下的印样', 'content': 'same-print-content'}
+    # Lin now durably recognizes P: blind X is rejected, blind Y earns a first receipt.
+    blind_x = {**review_request('reveal-x', received, ['X']), 'reviewer': 'Lin'}
+    blind_y = {**review_request('reveal-y', received, ['Y']), 'reviewer': 'Lin'}
+    assert site.ok('POST', '/reviews', blind_x)['status'] == 'rejected'
+    accepted_y = site.ok('POST', '/reviews', blind_y)
+    assert accepted_y['status'] == 'accepted' and accepted_y['receipt'] is not None
+    # Replaying the identical reveal returns the same success payload after a restart.
+    issuer.restart(); site.restart()
+    issuer.server.site_url = site.base_url(); site.server.issue_url = issuer.base_url()
+    assert issuer.request('POST', '/reveals', waiting) == (200, granted)
+    assert site.ok('GET', '/reviews/reveal-y') == accepted_y
+    record = {'case_id': 'reveal', 'input': {'packet': 'roll-known', 'reviewer': 'Lin', 'source': 'P'},
+              'granted': granted, 'blind': {'blind-x': 'rejected', 'blind-y': 'accepted'},
+              'code_paths': ['issue/reveals.py', 'intake/reveals.py', 'review/blind.py', 'handover.py'],
+              'oracle': 'The reveal grants P to Lin only; X is P on the deterministic roll so the blind '
+                        'review is rejected, while Y is Q and earns the first receipt.'}
+    print('POINTWISE_SCENARIO ' + json.dumps(record, ensure_ascii=False, sort_keys=True))
+
+
 def run_demo(root):
     with LocalService(serve_issue, root / 'issue.sqlite') as issuer, LocalService(serve_intake, root / 'site.sqlite') as site:
+        issuer.server.site_url = site.base_url()
+        site.server.issue_url = issuer.base_url()
         prepare_catalog(issuer)
         snapshot = issuer.ok('GET', '/recognitions/matinee')
         assert snapshot == {'round_id': 'matinee', 'recognitions': [{'reviewer': '林', 'source': 'P'}]}
@@ -155,6 +198,12 @@ def run_demo(root):
                                  'review/requests.py', 'closing/collect.py', 'closing/seal.py'],
                   'oracle': 'In PQ and QP each single clears once and the pair clears zero times. In the control QQ clears. X=P leaves PQ. Only the ordinary review and Y have formal receipts, in that order.'}
         print('POINTWISE_SCENARIO ' + json.dumps(record, ensure_ascii=False, sort_keys=True))
+
+        issuer.start()
+        # The site restarted above on a new port; re-point both services at each other.
+        issuer.server.site_url = site.base_url()
+        site.server.issue_url = issuer.base_url()
+        run_reveal_demo(issuer, site)
 
 
 if __name__ == '__main__':

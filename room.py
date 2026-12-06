@@ -14,6 +14,17 @@ class Problem(Exception):
         self.detail = detail
 
 
+class Deferred(Exception):
+    """A request that must wait for an in-flight reveal before it is decided."""
+
+    def __init__(self, code, detail, body=None):
+        super().__init__(detail)
+        self.status = 202
+        self.code = code
+        self.detail = detail
+        self.body = body if body is not None else {'error': code, 'detail': detail}
+
+
 def fields(value, required, optional=()):
     if not isinstance(value, dict):
         raise Problem(400, 'invalid_fields', 'Expected a JSON object')

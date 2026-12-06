@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from catalog.disclosures import Disclosure, read_authorized_disclosures
 from catalog.originals import read_original
 from catalog.samples import read_sample
-from room import Problem, array, fields, identifier, identifiers
+from room import Problem, array, fields, identifier, identifiers, text
 
 
 @dataclass(frozen=True)
@@ -16,16 +16,18 @@ class PacketDraft:
     actual_sources: tuple[str, ...]
     sources: tuple[str, ...]
     disclosures: tuple[Disclosure, ...]
+    reviewer: str | None
 
 
 def prepare_draft(db, value):
     data = fields(value, ('packet_id', 'round_id', 'previous_round_id', 'samples', 'sources'),
-                  ('disclosures',))
+                  ('disclosures', 'reviewer'))
     packet_id = identifier(data['packet_id'], 'packet_id')
     round_id = identifier(data['round_id'], 'round_id')
     previous_round_id = identifier(data['previous_round_id'], 'previous_round_id')
     if round_id == previous_round_id:
         raise Problem(400, 'invalid_round', 'The previous round must differ from the review round')
+    reviewer = None if data.get('reviewer') is None else text(data['reviewer'], 'reviewer')
 
     aliases, sample_ids, actual_sources = [], [], []
     for item in array(data['samples'], 'samples', nonempty=True):
@@ -44,4 +46,4 @@ def prepare_draft(db, value):
     disclosure_ids = identifiers(data.get('disclosures', []), 'disclosures', nonempty=False)
     disclosures = read_authorized_disclosures(db, disclosure_ids, sample_ids)
     return PacketDraft(packet_id, round_id, previous_round_id, tuple(aliases), tuple(sample_ids),
-                       tuple(actual_sources), sources, disclosures)
+                       tuple(actual_sources), sources, disclosures, reviewer)

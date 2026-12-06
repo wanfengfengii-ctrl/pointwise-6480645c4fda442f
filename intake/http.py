@@ -5,11 +5,12 @@ from closing.read import read_closed
 from closing.rounds import initialize_rounds, read_round_context, register_round
 from closing.seal import close, initialize_closed_books
 from intake.received import initialize_received_packets, receive_packet
+from intake.reveals import apply_reveal_grant, initialize_reveal_grants
 from intake.supplements import apply_supplement, initialize_supplements
 from intake.view import read_intake_view
 from review.eligibility import initialize_recognition_snapshots, install_recognition_snapshot
 from review.receipts import initialize_review_store
-from review.requests import read_review, submit_review
+from review.requests import prepare_review, read_review
 from room import Problem, connect, fields, text, transaction
 from transport import RoomHandler, RoomServer, run_service
 
@@ -22,9 +23,13 @@ def initialize_intake_store(database):
         initialize_review_store(db)
         initialize_rounds(db)
         initialize_closed_books(db)
+        initialize_reveal_grants(db)
 
 
 class IntakeHandler(RoomHandler):
+    def manages_own_transaction(self, method, path, payload):
+        return method == 'POST' and path == ('reviews',)
+
     def route(self, db, method, path, payload):
         match method, path:
             case 'POST', ('receive',):
@@ -38,9 +43,11 @@ class IntakeHandler(RoomHandler):
             case 'POST', ('recognition-snapshots',):
                 return install_recognition_snapshot(db, payload)
             case 'POST', ('reviews',):
-                return submit_review(db, payload)
+                return self.submit_with_transaction(db, payload)
             case 'GET', ('reviews', request_id):
                 return read_review(db, request_id)
+            case 'POST', ('reveal-grants',):
+                return apply_reveal_grant(db, payload)
             case 'POST', ('rounds',):
                 return asdict(register_round(db, payload))
             case 'GET', ('rounds', round_id):
@@ -52,10 +59,21 @@ class IntakeHandler(RoomHandler):
                 return read_closed(db, book_id).public()
         raise Problem(404, 'unknown_route', 'Unknown workshop route')
 
+    def submit_with_transaction(self, db, payload):
+        issue_url = self.server.issue_url
+        # Peer coordination and the in-flight reveal check run without a write lock.
+        decide = prepare_review(db, payload, issue_url=issue_url)
+        # The local verdict and any first receipt commit in a single write transaction.
+        with transaction(db, write=True):
+            return decide()
 
-def serve_intake(database, host='127.0.0.1', port=0):
+
+def serve_intake(database, host='127.0.0.1', port=0, *, site_url=None, issue_url=None):
     initialize_intake_store(database)
-    return RoomServer(database, IntakeHandler, host, port)
+    server = RoomServer(database, IntakeHandler, host, port)
+    server.issue_url = issue_url
+    server.site_url = site_url
+    return server
 
 
 if __name__ == '__main__':

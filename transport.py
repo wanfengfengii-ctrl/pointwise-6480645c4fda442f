@@ -4,7 +4,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
-from room import Problem, canonical, connect, decode_json, transaction
+from room import Deferred, Problem, canonical, connect, decode_json, transaction
 
 
 class RoomHandler(BaseHTTPRequestHandler):
@@ -13,6 +13,9 @@ class RoomHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.dispatch('POST')
+
+    def manages_own_transaction(self, method, path, payload):
+        return False
 
     def log_message(self, format, *args):
         return
@@ -45,10 +48,17 @@ class RoomHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self.read_payload() if method == 'POST' else None
-            with closing(connect(self.server.database)) as db, transaction(db, write=method == 'POST'):
-                result = self.route(db, method, path, payload)
+            own_transaction = self.manages_own_transaction(method, path, payload)
+            if own_transaction:
+                with closing(connect(self.server.database)) as db:
+                    result = self.route(db, method, path, payload)
+            else:
+                with closing(connect(self.server.database)) as db, transaction(db, write=method == 'POST'):
+                    result = self.route(db, method, path, payload)
         except Problem as error:
             self.write_response(error.status, {'error': error.code, 'detail': error.detail})
+        except Deferred as deferred:
+            self.write_response(deferred.status, deferred.body)
         except sqlite3.Error:
             self.write_response(500, {'error': 'storage_error', 'detail': 'The storage operation failed'})
         else:
@@ -58,6 +68,8 @@ class RoomHandler(BaseHTTPRequestHandler):
 class RoomServer(ThreadingHTTPServer):
     def __init__(self, database, handler, host, port):
         self.database = database
+        self.site_url = None
+        self.issue_url = None
         super().__init__((host, port), handler)
 
 
@@ -66,8 +78,13 @@ def run_service(serve, description):
     parser.add_argument('--db', required=True, help='SQLite database path')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--site-url', default=None,
+                        help='Base URL of the intake service used for reveal handover')
+    parser.add_argument('--issue-url', default=None,
+                        help='Base URL of the issuing service used for in-flight reveal checks')
     args = parser.parse_args()
-    with serve(args.db, host=args.host, port=args.port) as server:
+    with serve(args.db, host=args.host, port=args.port,
+               site_url=args.site_url, issue_url=args.issue_url) as server:
         try:
             server.serve_forever()
         except KeyboardInterrupt:

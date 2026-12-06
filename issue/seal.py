@@ -22,6 +22,8 @@ def issue_packet(db, value):
     body = {'packet_id': draft.packet_id, 'round_id': draft.round_id,
             'previous_round_id': draft.previous_round_id, 'aliases': list(draft.aliases),
             'evidence': evidence.public()}
+    if draft.reviewer is not None:
+        body['reviewer'] = draft.reviewer
     digest = sha256(canonical(body).encode('ascii')).hexdigest()
     raw = canonical({'version': 1, 'kind': 'photo-review', 'body': body, 'digest': digest}).encode('ascii')
     receipt = IssueReceipt(f'issued-{draft.packet_id}', draft.packet_id, digest)

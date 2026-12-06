@@ -1,5 +1,6 @@
 from dataclasses import asdict, dataclass
 
+from intake.reveals import pending_reveal_source
 from intake.view import read_intake_view
 from review.blind import submit_blind_review
 from review.ordinary import submit_ordinary_review
@@ -30,21 +31,39 @@ class ReviewRequest:
         return canonical(asdict(self))
 
 
-def submit_review(db, value):
+def _terminal_reply(db, request, state):
+    if state == 'accepted':
+        return review_outcome(request.request_id, state, read_first_receipt(db, request.request_id))
+    return review_outcome(request.request_id, state)
+
+
+def prepare_review(db, value, *, issue_url=None):
+    """Resolve everything that may need a peer call, without opening a write lock.
+
+    Returns a callable that performs the local decision inside the caller's
+    write transaction, or a ready-made terminal reply for replay requests.
+    A Deferred raised here means an in-flight reveal could change the verdict.
+    """
     request = ReviewRequest.parse(value)
     stored = read_request_state(db, request.request_id)
     if stored is not None:
         binding, state = stored
         if binding != request.binding():
             raise Problem(409, 'request_conflict', 'The review number already has different parameters')
-        if state == 'accepted':
-            return review_outcome(request.request_id, state, read_first_receipt(db, request.request_id))
-        if state == 'rejected':
-            return review_outcome(request.request_id, state)
+        if state in ('accepted', 'rejected'):
+            return lambda: _terminal_reply(db, request, state)
     view = read_intake_view(db, request.received_id)
     if request.mode == 'ordinary':
-        return submit_ordinary_review(db, request, view)
-    return submit_blind_review(db, request, view)
+        return lambda: submit_ordinary_review(db, request, view)
+    # This is the only step that may call the issuing service; it runs before
+    # any write transaction so a disconnected peer never holds a database lock.
+    pending_sources = pending_reveal_source(db, view, request.reviewer, issue_url)
+    return lambda: submit_blind_review(db, request, view, pending_sources=pending_sources)
+
+
+def submit_review(db, value, *, issue_url=None):
+    decide = prepare_review(db, value, issue_url=issue_url)
+    return decide()
 
 
 def read_review(db, request_id):
